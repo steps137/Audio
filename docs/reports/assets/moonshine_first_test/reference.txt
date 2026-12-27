@@ -1,0 +1,11 @@
+Thanks for taking the time to meet with me. I can walk you through a recent project that involved moving a reporting service to a new platform. The system looked stable in testing, but the first production run showed a problem that we had not seen before.
+
+On Tuesday morning, the dashboard showed fourteen failed requests out of two hundred. I checked the raw logs and found that the requests did not fail at the same time. Most of them came from one region and started immediately after a routine certificate update.
+
+My teammate Maya suggested rolling back the entire release. I asked her to wait while I checked whether the database was involved. The query times were normal, and we could reproduce the failure without using the database at all. That narrowed our search to the connection between two services.
+
+The most important detail was that we could retry a read request, but we could not retry a payment automatically. We changed the retry rule for reads and left payments alone. After the change, the service recovered in about forty seconds, and the error rate stayed low for the rest of the afternoon.
+
+I gave the team a short update at three thirty. We could deliver the internal report by Friday, but we could not promise a public launch before Monday. I wrote down both dates and asked the project manager to confirm the customer agreement before sending any update.
+
+If I had to do that project again, I would test the certificate update separately. I would also keep a small replay file with realistic traffic so that the next engineer could reproduce the failure in a few minutes. That would make the diagnosis faster and the release easier to review.
