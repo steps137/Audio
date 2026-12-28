@@ -1,14 +1,36 @@
 """Run the local QuickMT English-to-Russian checkpoint on one worker."""
 
+from importlib.util import find_spec
 from pathlib import Path
+import sys
 
 
 DEFAULT_MODEL = Path(__file__).resolve().parents[1] / '.cache/task-005/models/quickmt'
+CACHED_RUNTIME = DEFAULT_MODEL.parents[1] / 'venv/Lib/site-packages'
 MODEL_FILES = (
     'config.json', 'model.bin', 'source_vocabulary.json', 'target_vocabulary.json',
     'src.spm.model', 'tgt.spm.model',
 )
 MAX_OUTPUT = 256
+
+
+def _backend_classes():
+    """Prefer installed dependencies, with the existing Windows benchmark as a fallback."""
+    cached_path = str(CACHED_RUNTIME)
+    use_cache = (sys.platform == 'win32' and sys.version_info[:2] == (3, 12)
+                 and cached_path not in sys.path and CACHED_RUNTIME.is_dir()
+                 and any(find_spec(package) is None for package in ('ctranslate2', 'sentencepiece')))
+    if use_cache:
+        # Append only while loading the backend, keeping the main venv's other packages first.
+        sys.path.append(cached_path)
+    try:
+        from ctranslate2 import Translator
+        from sentencepiece import SentencePieceProcessor
+
+        return Translator, SentencePieceProcessor
+    finally:
+        if use_cache:
+            sys.path.remove(cached_path)
 
 
 class QuickMT:
@@ -31,8 +53,7 @@ class QuickMT:
             )
 
         try:
-            import ctranslate2
-            import sentencepiece
+            translator, sentencepiece_processor = _backend_classes()
         except (ImportError, OSError) as exc:
             raise RuntimeError(
                 'Не удалось загрузить зависимости QuickMT. '
@@ -40,9 +61,9 @@ class QuickMT:
             ) from exc
 
         try:
-            self._source = sentencepiece.SentencePieceProcessor(model_file=str(model_dir / 'src.spm.model'))
-            self._target = sentencepiece.SentencePieceProcessor(model_file=str(model_dir / 'tgt.spm.model'))
-            self._engine = ctranslate2.Translator(
+            self._source = sentencepiece_processor(model_file=str(model_dir / 'src.spm.model'))
+            self._target = sentencepiece_processor(model_file=str(model_dir / 'tgt.spm.model'))
+            self._engine = translator(
                 str(model_dir), device='cpu', compute_type='int8',
                 intra_threads=threads, inter_threads=1,
             )

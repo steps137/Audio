@@ -45,17 +45,7 @@ $python = '.\.cache\task-003\venv\Scripts\python.exe'
 
 Если QuickMT не загрузилась, окно показывает причину и сохраняет доступ к английскому тексту. После восстановления файлов или зависимостей нажмите **Повторить**. Для запуска прежнего английского режима используйте `.\Start-Captions.cmd --translation off`. Параметр `--translation final` оставляет ранний английский текст и переводит только по финалам Moonshine.
 
-На машине, где уже собраны окружения TASK_003 и TASK_005, можно запустить окно без установки пакетов. Следующая команда подключает к процессу субтитров ранее проверенные локальные зависимости из TASK_005. Она рассчитана на существующие окружения этого проекта.
-
-```powershell
-$captionsPreviousPythonPath = $env:PYTHONPATH
-try {
-    $env:PYTHONPATH = (Resolve-Path '.\.cache\task-005\venv\Lib\site-packages').Path
-    .\Start-Captions.cmd
-} finally {
-    $env:PYTHONPATH = $captionsPreviousPythonPath
-}
-```
+Если основному окружению не хватает зависимостей QuickMT, на Windows с Python 3.12 приложение автоматически использует уже установленные локальные пакеты из окружения TASK_005. Для этой машины достаточно обычного запуска через [Start-Captions.cmd](../Start-Captions.cmd).
 
 ## Проверка на тестовом материале
 
