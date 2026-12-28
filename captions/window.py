@@ -200,6 +200,19 @@ class _Transcript(QPlainTextEdit):
         super().paintEvent(event)
         self.painted.emit()
 
+    def set_caption_size(self, points):
+        """Resize the hypothesis text and keep following its end when already at the bottom."""
+        font = self.font()
+        if font.pointSizeF() == points:
+            return
+        scroll = self.verticalScrollBar()
+        following = scroll.value() == scroll.maximum()
+        font.setPointSizeF(points)
+        self.setFont(font)
+        self.setMinimumHeight(self.fontMetrics().lineSpacing() + 12)
+        if following:
+            scroll.setValue(scroll.maximum())
+
     def show_text(self, current):
         """Edit the changed range and retain the reading position and selection."""
         previous = self.toPlainText()
@@ -879,7 +892,9 @@ class CaptionWindow(QMainWindow):
 
     @Slot()
     def _apply_caption_font_sizes(self):
-        self.history.set_caption_sizes(self.main_font_size.value(), self.subtitle_font_size.value())
+        main_points = self.main_font_size.value()
+        self.history.set_caption_sizes(main_points, self.subtitle_font_size.value())
+        self.draft.set_caption_size(main_points)
 
     @Slot(int)
     def _apply_background_transparency(self, percent):
