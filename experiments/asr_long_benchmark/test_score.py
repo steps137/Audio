@@ -1,0 +1,47 @@
+"""Regression checks for scoring boundaries independently of lexical edits."""
+
+import unittest
+
+from elevenlabs import sentence_spans
+from score import score
+
+
+class ScoreTests(unittest.TestCase):
+    def test_merge_has_zero_wer_and_a_missing_boundary(self):
+        result = score(["The service recovered.", "The logs were clean."], "The service recovered the logs were clean.")
+        self.assertEqual(result["overall"]["wer"], 0)
+        self.assertEqual(result["boundaries"]["missing"], [3])
+
+    def test_extra_period_does_not_change_wer(self):
+        result = score(["The service recovered."], "The service. Recovered.")
+        self.assertEqual(result["overall"]["wer"], 0)
+        self.assertEqual(result["boundaries"]["extra"], [2])
+
+    def test_time_and_negation_are_normalized_separately(self):
+        result = score(["At seven thirty we could not retry.", "Forty requests passed."],
+                       "At 7.30 we could retry. 40 requests passed.")
+        self.assertEqual(result["overall"]["edits"], {"deletion": 1})
+        self.assertEqual(result["sentences"][0]["edits"][0]["expected"], "not")
+        self.assertEqual(result["boundaries"]["correct"], 1)
+
+    def test_regression_is_visible_in_stable_latency(self):
+        events = [{"wall_s": 0.9, "text": "The service recovered."},
+                  {"wall_s": 1.0, "text": "The device recovered."},
+                  {"wall_s": 1.3, "text": "The service recovered."}]
+        result = score(["The service recovered."], events[-1]["text"], events, [{"id": 1, "end_s": 0.8}])
+        latency = result["sentences"][0]["latency"]
+        self.assertAlmostEqual(latency["first_final_prefix_s"], 0.1)
+        self.assertAlmostEqual(latency["stable_final_prefix_s"], 0.5)
+
+    def test_elevenlabs_alignment_is_tied_to_exact_text(self):
+        lines = ["Yes.", "It did."]
+        text = " ".join(lines)
+        timing = {"characters": list(text), "character_start_times_seconds": list(range(len(text))),
+                  "character_end_times_seconds": list(range(1, len(text) + 1))}
+        self.assertEqual(sentence_spans(lines, timing), [{"id": 1, "start_s": 0, "end_s": 3},
+                                                        {"id": 2, "start_s": 5, "end_s": 11}])
+        self.assertEqual(sentence_spans(["No.", "It did."], timing), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

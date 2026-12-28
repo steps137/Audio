@@ -9,3 +9,7 @@ Durable milestone and decision history. Keep entries compact and link to authori
 ## 27 декабря 2026
 
 - Развёрнута Moonshine Medium Streaming и проведён первый парный тест на CPU целевого Windows-ПК. Зафиксированы эталон, две записи, расшифровки и ошибки. Эти данные служат исходным измерением для последующей проверки системного захвата. [REPORT_001](../reports/REPORT_001_00_moonshine_first_test.md)
+
+## 28 декабря 2026
+
+- На двух длинных WAV выполнена матрица Moonshine, Nemotron INT8 и Qwen3-ASR INT8 с оценкой слов, границ, загрузки и задержек. Закреплён [порядок ElevenLabs](../contracts/elevenlabs_voice_synthesis.md). Генерация двух голосов из аккаунта ждёт доступа. [REPORT_002](../reports/REPORT_002_00_asr_long_benchmark.md)
