@@ -5,10 +5,10 @@ from pathlib import Path
 from threading import Event, Thread
 from time import perf_counter_ns
 
-from PySide6.QtCore import QEvent, QPoint, QRect, QSettings, Qt, Signal, Slot
-from PySide6.QtGui import QIcon, QPainter, QPalette, QPixmap, QRegion, QTextBlockFormat, QTextCharFormat, QTextCursor
+from PySide6.QtCore import QEvent, QLineF, QPoint, QRect, QRectF, QSettings, Qt, Signal, Slot
+from PySide6.QtGui import QIcon, QPainter, QPalette, QPen, QPixmap, QRegion, QTextBlockFormat, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-                              QGridLayout, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox,
+                              QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QMainWindow, QMenu, QMessageBox,
                               QPlainTextEdit, QPushButton, QRadioButton, QSizePolicy, QSpinBox, QSplitter,
                               QSplitterHandle, QTextEdit, QToolButton, QVBoxLayout, QWidget)
 from shiboken6 import isValid
@@ -30,7 +30,9 @@ DIVIDER_HEIGHT = 10
 MAX_BACKGROUND_TRANSPARENCY = 50  # Keep a visible backing behind the captions.
 LANGUAGES = {'EN': 'Английские субтитры', 'RU': 'Русские субтитры', 'EN+RU': 'Английские и русские субтитры'}
 LANGUAGE_PREFERENCE = 'translation-display'
-PAIRED_RUSSIAN_SCALE = 0.83
+DEFAULT_PAIRED_SCALE = 0.83
+MAIN_FONT_PREFERENCE = 'caption-font-size-pt'
+SUBTITLE_FONT_PREFERENCE = 'caption-subtitle-size-pt'
 PAIR_GAP = 6
 FAULT_STYLE = '''QPushButton { background: #b42318; color: white; border: 1px solid #8a1c13; border-radius: 4px; }
                  QPushButton:focus { border: 2px solid #ffffff; }
@@ -96,6 +98,25 @@ class _DragTitle(_ElidedLabel):
             event.accept()
         else:
             super().mousePressEvent(event)
+
+
+class _CloseButton(QPushButton):
+    """Draw a centered cross over the button's native surface and focus state."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        side = min(self.width(), self.height())
+        center = QRectF(self.rect()).center()
+        x, y = center.x(), center.y()
+        arm = side * 0.20
+        pen = QPen(self.palette().color(QPalette.ColorRole.ButtonText))
+        pen.setWidthF(side * 0.10)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(pen)
+            painter.drawLine(QLineF(x - arm, y - arm, x + arm, y + arm))
+            painter.drawLine(QLineF(x - arm, y + arm, x + arm, y - arm))
 
 
 class _ResizeBorder(QWidget):
@@ -280,6 +301,7 @@ class _UpperTranscript(QTextEdit):
         self._paragraphs = ()
         self._mode = 'EN'
         self._viewport_anchor = None
+        self._subtitle_points = self.font().pointSizeF() * DEFAULT_PAIRED_SCALE
         self.viewport().setAutoFillBackground(False)
         self.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
 
@@ -301,6 +323,28 @@ class _UpperTranscript(QTextEdit):
             for number, paragraph in enumerate(self._paragraphs):
                 self._format(number, paragraph)
 
+    def set_caption_sizes(self, main_points, subtitle_points):
+        """Apply point sizes to existing text while keeping follow mode or the reading position."""
+        scroll = self.verticalScrollBar()
+        following = scroll.value() == scroll.maximum()
+        anchor = self.cursorForPosition(QPoint(1, 1))
+        top = self.cursorRect(anchor).top()
+        self._viewport_anchor = None
+        self._subtitle_points = subtitle_points
+        font = self.font()
+        if font.pointSizeF() != main_points:
+            font.setPointSizeF(main_points)
+            self.setFont(font)
+            self.setMinimumHeight(self.fontMetrics().lineSpacing() + 12)
+        else:
+            for number, paragraph in enumerate(self._paragraphs):
+                if paragraph.paired:
+                    self._format(number, paragraph)
+        if following:
+            scroll.setValue(scroll.maximum())
+        else:
+            scroll.setValue(scroll.value() + self.cursorRect(anchor).top() - top)
+
     def _format(self, number, paragraph):
         cursor = QTextCursor(self.document().findBlockByNumber(number))
         block_format = QTextBlockFormat()
@@ -309,12 +353,7 @@ class _UpperTranscript(QTextEdit):
         cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
         style = QTextCharFormat()
         if paragraph.paired:
-            font = self.font()
-            if font.pointSizeF() > 0:
-                style.setFontPointSize(font.pointSizeF() * PAIRED_RUSSIAN_SCALE)
-            elif font.pixelSize() > 0:
-                font.setPixelSize(max(1, round(font.pixelSize() * PAIRED_RUSSIAN_SCALE)))
-                style.setFont(font)
+            style.setFontPointSize(self._subtitle_points)
         style.setFontItalic(paragraph.state != 'ready')
         cursor.setCharFormat(style)
         cursor.setBlockCharFormat(style)
@@ -639,7 +678,7 @@ class CaptionWindow(QMainWindow):
         self.toggle = QPushButton('Старт')
         self.toggle.clicked.connect(self.toggle_capture)
         header.addWidget(self.toggle, 0, 4)
-        self.close_button = QPushButton('×')
+        self.close_button = _CloseButton()
         self.close_button.setAccessibleName('Закрыть окно')
         self.close_button.setToolTip('Закрыть окно')
         self.close_button.clicked.connect(self.close)
@@ -705,6 +744,7 @@ class CaptionWindow(QMainWindow):
         self.draft.painted.connect(self._count_paint)
         self.background_transparency.valueChanged.connect(self._apply_background_transparency)
         self._apply_background_transparency(self.background_transparency.value())
+        self._apply_caption_font_sizes()
         self.statistics = StatisticsDialog(self)
         self.resize(560, 230)
         self._layout_header()
@@ -787,6 +827,12 @@ class CaptionWindow(QMainWindow):
         self.background_transparency.valueChanged.connect(
             lambda value: self.preferences.setValue('background-transparency', value))
         appearance.addRow('Прозрачность &фона', self.background_transparency)
+        font = self.font()
+        main_points = font.pointSizeF() if font.pointSizeF() > 0 else 72 * font.pixelSize() / self.logicalDpiY()
+        self.main_font_size = self._font_size_control(MAIN_FONT_PREFERENCE, main_points)
+        self.subtitle_font_size = self._font_size_control(SUBTITLE_FONT_PREFERENCE, main_points * DEFAULT_PAIRED_SCALE)
+        appearance.addRow('Размер &основного текста', self.main_font_size)
+        appearance.addRow('Размер &подстрочника (EN+RU)', self.subtitle_font_size)
         settings_layout.addLayout(appearance)
         self.experimental = QGroupBox('Экспериментальные настройки')
         form = QFormLayout(self.experimental)
@@ -820,6 +866,20 @@ class CaptionWindow(QMainWindow):
         buttons.button(QDialogButtonBox.StandardButton.Close).setText('Закрыть')
         buttons.rejected.connect(self.settings.reject)
         settings_layout.addWidget(buttons)
+
+    def _font_size_control(self, preference, default):
+        control = QDoubleSpinBox()
+        control.setRange(6, 72)
+        control.setDecimals(1)
+        control.setSuffix(' пт')
+        control.setValue(self.preferences.value(preference, default, type=float))
+        control.valueChanged.connect(lambda size: self.preferences.setValue(preference, size))
+        control.valueChanged.connect(self._apply_caption_font_sizes)
+        return control
+
+    @Slot()
+    def _apply_caption_font_sizes(self):
+        self.history.set_caption_sizes(self.main_font_size.value(), self.subtitle_font_size.value())
 
     @Slot(int)
     def _apply_background_transparency(self, percent):

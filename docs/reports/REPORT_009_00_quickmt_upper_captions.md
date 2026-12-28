@@ -71,6 +71,10 @@ $python = '.\.cache\task-003\venv\Scripts\python.exe'
 
 В стандартном окружении запуска на целевом ПК воспроизведено сообщение `No module named 'ctranslate2'` без `PYTHONPATH`. Ввод английского текста продолжался. Теперь загрузчик QuickMT использует нужные локальные зависимости из имеющегося окружения TASK_005, когда их нет в основном Python. На том же шестисекундном WAV окно Qt Windows отрисовало шесть русских ответов без ошибки перевода. Пройдено 27 регрессионных тестов. [До исправления](assets/quickmt_upper_captions/launcher-before.json) · [После исправления](assets/quickmt_upper_captions/launcher-after.json)
 
+### Настройки размера текста и кнопка закрытия
+
+Крестик рисуется по центру кнопки широкими линиями. В настройках добавлены отдельные размеры основного текста и подстрочника EN+RU. В нативном Qt изменение 22 и 16 пт применилось к уже отображённой паре, выделение сохранилось, а новый процесс прочитал оба значения из файла настроек. Проверено закрытие окна кликом по кнопке, положение крестика по пикселям и применение основного размера в режиме RU. Прошли 27 регрессионных тестов. [Настройки](assets/quickmt_upper_captions/caption-font-settings.png) · [Верхнее окно](assets/quickmt_upper_captions/caption-font-preview.png)
+
 ### Воспроизведение и восстановление контекста
 
 Читайте [актуальную схему окна](../architecture/windows_captions.md) и [TASK_009](../tasks/TASK_009_00_quickmt_upper_captions.md). Команды парного прогона и демонстрации находятся [в инструкции запуска](../../captions/README.md#проверка-на-тестовом-материале). Параметры короткой серии — `--direct-rate 48000 --limit 38` и `--translation off|final|early`, с отдельным прогоном `--quickmt-beam-size 1`. Данные сохранены в локальном наборе результатов. [Архивная матрица](assets/quickmt_upper_captions/matrix-current.json) · [Ранний прогон Настасьи](assets/quickmt_upper_captions/nastasia-early-b2-48k.json) · [Ранний прогон Ernesto](assets/quickmt_upper_captions/ernesto-early-b2.json) · [Подсчёт правок](assets/quickmt_upper_captions/summarize_live.py)
