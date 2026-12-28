@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from elevenlabs import NASTASIA_ID, sentence_spans, verify_voices
 from score import score
+from word_latency import visibility
 
 
 class ScoreTests(unittest.TestCase):
@@ -54,6 +55,19 @@ class ScoreTests(unittest.TestCase):
         responses[1]["voice_id"] = NASTASIA_ID
         with patch("elevenlabs.api", side_effect=responses), self.assertRaises(RuntimeError):
             verify_voices("dummy", expected)
+
+    def test_word_latency_tracks_repeated_occurrences_and_revisions(self):
+        words = [{"word": "retry", "start_s": 0.4, "end_s": 0.7},
+                 {"word": "retry", "start_s": 1.45, "end_s": 1.7}]
+        events = [{"wall_s": 0.8, "audio_end_s": 0.8, "text": "Retry."},
+                  {"wall_s": 1.0, "audio_end_s": 1.0, "text": "Repair."},
+                  {"wall_s": 1.8, "audio_end_s": 1.8, "text": "Retry. Retry."}]
+        result = visibility(words, events[-1]["text"], events)
+        self.assertEqual([row["reference_word_index"] for row in result["matches"]], [1, 2])
+        first, second = result["matches"]
+        self.assertAlmostEqual(first["first_s"], 0.1)
+        self.assertAlmostEqual(first["stable_s"], 1.1)
+        self.assertAlmostEqual(second["first_s"], 0.1)
 
 
 if __name__ == "__main__":
