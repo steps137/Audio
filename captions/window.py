@@ -3,11 +3,11 @@
 from threading import Event, Thread
 from time import perf_counter_ns
 
-from PySide6.QtCore import QIODevice, QSaveFile, Qt, Signal, Slot
-from PySide6.QtGui import QRegion, QTextCursor
+from PySide6.QtCore import QEvent, QIODevice, QPoint, QRect, QSaveFile, Qt, Signal, Slot
+from PySide6.QtGui import QPainter, QPalette, QRegion, QTextCursor
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QMainWindow,
-                               QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSizePolicy, QToolButton,
-                               QVBoxLayout, QWidget)
+                               QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QSplitterHandle,
+                               QToolButton, QVBoxLayout, QWidget)
 
 from .session import Status, run_session
 from .wasapi import available_outputs
@@ -15,8 +15,10 @@ from .wasapi import available_outputs
 
 PHASES = {'loading': 'Загрузка модели…', 'waiting': 'Ожидание звука', 'listening': 'Есть сигнал',
           'finishing': 'Завершение…', 'stopped': 'Остановлено', 'lost': 'Потеря выхода', 'error': 'Ошибка'}
-EDGE_X = 6
-EDGE_Y = 5
+MARGIN_X = 6
+MARGIN_Y = 5
+RESIZE_MARGIN = 12
+DIVIDER_HEIGHT = 10
 FAULT_STYLE = '''QPushButton { background: #b42318; color: white; border: 1px solid #8a1c13; border-radius: 4px; }
                  QPushButton:focus { border: 2px solid #ffffff; }
                  QPushButton:hover:enabled { background: #9e2118; }'''
@@ -33,27 +35,44 @@ class _DragTitle(QLabel):
 
 
 class _ResizeBorder(QWidget):
-    """Expose native resize gestures in the margins around a frameless window."""
+    """Expand the input ring while leaving buttons and scrollbars interactive."""
 
-    def __init__(self, parent):
+    def __init__(self, parent, controls):
         super().__init__(parent)
+        self.controls = controls
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
         self.setMouseTracking(True)
+        for control in controls:
+            control.installEventFilter(self)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        inside = self.rect().adjusted(EDGE_X, EDGE_Y, -EDGE_X, -EDGE_Y)
-        self.setMask(QRegion(self.rect()).subtracted(QRegion(inside)))
+        self.update_mask()
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide):
+            self.update_mask()
+        return super().eventFilter(watched, event)
+
+    def update_mask(self):
+        panel = self.parentWidget()
+        inside = self.rect().adjusted(RESIZE_MARGIN, RESIZE_MARGIN, -RESIZE_MARGIN, -RESIZE_MARGIN)
+        region = QRegion(self.rect()).subtracted(QRegion(inside))
+        for control in self.controls:
+            if control.isVisibleTo(panel):
+                rect = QRect(control.mapTo(panel, QPoint()), control.size())
+                region -= QRegion(rect)
+        self.setMask(region)
 
     def _edges(self, position):
         edges = Qt.Edge(0)
-        if position.x() < EDGE_X:
+        if position.x() < RESIZE_MARGIN:
             edges |= Qt.Edge.LeftEdge
-        elif position.x() >= self.width() - EDGE_X:
+        elif position.x() >= self.width() - RESIZE_MARGIN:
             edges |= Qt.Edge.RightEdge
-        if position.y() < EDGE_Y:
+        if position.y() < RESIZE_MARGIN:
             edges |= Qt.Edge.TopEdge
-        elif position.y() >= self.height() - EDGE_Y:
+        elif position.y() >= self.height() - RESIZE_MARGIN:
             edges |= Qt.Edge.BottomEdge
         return edges
 
@@ -89,6 +108,32 @@ class _Transcript(QPlainTextEdit):
             scrollbar.setValue(scrollbar.maximum())
 
 
+class _TextDivider(QSplitterHandle):
+    """Draw a compact grip and support Up and Down when focused."""
+
+    def paintEvent(self, event):
+        center = self.rect().center()
+        role = QPalette.ColorRole.Highlight if self.hasFocus() or self.underMouse() else QPalette.ColorRole.Mid
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(self.palette().color(role))
+            painter.drawRoundedRect(center.x() - 14, center.y() - 1, 28, 3, 1.5, 1.5)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Up:
+            self.moveSplitter(self.y() - DIVIDER_HEIGHT)
+        elif event.key() == Qt.Key.Key_Down:
+            self.moveSplitter(self.y() + DIVIDER_HEIGHT)
+        else:
+            super().keyPressEvent(event)
+
+
+class _TextSplitter(QSplitter):
+    def createHandle(self):
+        return _TextDivider(self.orientation(), self)
+
+
 class CaptionWindow(QMainWindow):
     """Manage a single capture, keeping history and provisional text independent."""
 
@@ -112,7 +157,7 @@ class CaptionWindow(QMainWindow):
         panel = QWidget()
         self.setCentralWidget(panel)
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(EDGE_X, EDGE_Y, EDGE_X, EDGE_Y)
+        layout.setContentsMargins(MARGIN_X, MARGIN_Y, MARGIN_X, MARGIN_Y)
         layout.setSpacing(4)
 
         header = QHBoxLayout()
@@ -157,24 +202,36 @@ class CaptionWindow(QMainWindow):
         self.history.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.history.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.history.setTabChangesFocus(True)
-        layout.addWidget(self.history, 1)
 
-        self.draft = QPlainTextEdit(readOnly=True)
+        self.draft = _Transcript(readOnly=True)
         self.draft.setAccessibleName('Текущая гипотеза')
         self.draft.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.draft.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.draft.setFixedHeight(2 * self.draft.fontMetrics().lineSpacing() + 13)
         self.draft.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        layout.addWidget(self.draft)
-        self.border = _ResizeBorder(panel)
+
+        self.splitter = _TextSplitter(Qt.Orientation.Vertical)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(DIVIDER_HEIGHT)
+        for text_area in (self.history, self.draft):
+            text_area.setMinimumHeight(text_area.fontMetrics().lineSpacing() + 12)
+            self.splitter.addWidget(text_area)
+        layout.addWidget(self.splitter, 1)
+        divider = self.splitter.handle(1)
+        divider.setAccessibleName('Высота полей субтитров')
+        divider.setToolTip('Потяните вверх или вниз, чтобы изменить высоту полей')
+        divider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.border = _ResizeBorder(panel, (self.menu_button, self.toggle, self.close_button, divider,
+                                           self.history.verticalScrollBar(), self.draft.verticalScrollBar()))
+        self.splitter.splitterMoved.connect(self.border.update_mask)
 
         self.setTabOrder(self.menu_button, self.toggle)
         self.setTabOrder(self.toggle, self.close_button)
         self.setTabOrder(self.close_button, self.history)
+        self.setTabOrder(self.history, divider)
         self.worker_status.connect(self.on_status, Qt.ConnectionType.QueuedConnection)
         self.worker_text.connect(self.on_text, Qt.ConnectionType.QueuedConnection)
         self.worker_done.connect(self.on_done, Qt.ConnectionType.QueuedConnection)
         self.resize(560, 230)
+        self.splitter.setSizes([145, 2 * self.draft.fontMetrics().lineSpacing() + 13])
         self.border.setGeometry(panel.rect())
         self.refresh_outputs()
 
@@ -234,6 +291,7 @@ class CaptionWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, 'border'):
             self.border.setGeometry(self.centralWidget().rect())
+            self.border.update_mask()
 
     @Slot()
     def refresh_outputs(self):
