@@ -45,7 +45,7 @@ class _Run:
         self.recorded = []
         self.blocks = []
         self.events = []
-        self.confirmed = []
+        self.lines = {}
         self.statuses = []
         self.cpu_samples = []
         self.stop_sampler = Event()
@@ -68,9 +68,15 @@ class _Run:
             self.recorded.append(samples)
 
     def widget(self, update, timestamp):
-        self.confirmed.extend(update.confirmed)
-        text = ' '.join([*self.confirmed, update.provisional]).strip()
+        for key in update.removed:
+            self.lines.pop(key, None)
+        for line in update.lines:
+            self.lines[line.line_id] = line
+        text = ' '.join(part for line in self.ordered_lines() for part in (line.top, line.tail) if part)
         self.events.append((text, update, timestamp))
+
+    def ordered_lines(self):
+        return sorted(self.lines.values(), key=lambda line: (line.start_s, line.line_id))
 
     def observe_status(self, status):
         if not self.statuses or self.statuses[-1] != status.phase:
@@ -126,7 +132,7 @@ class _Run:
             self.done.put(None)
 
     def results(self, reference, voice):
-        final = ' '.join(self.confirmed)
+        final = ' '.join(line.top for line in self.ordered_lines() if line.final and line.top)
         word_events = []
         measured = self.cpu_samples
         cpu = None

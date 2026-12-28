@@ -1,15 +1,22 @@
 """Qt window and queued delivery of worker state, with no audio in the UI."""
 
+from pathlib import Path
 from threading import Event, Thread
 from time import perf_counter_ns
 
-from PySide6.QtCore import QEvent, QIODevice, QPoint, QRect, QSaveFile, Qt, Signal, Slot
-from PySide6.QtGui import QPainter, QPalette, QRegion, QTextCursor
-from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QMainWindow,
+from PySide6.QtCore import QEvent, QPoint, QRect, QSettings, Qt, Signal, Slot
+from PySide6.QtGui import QIcon, QPainter, QPalette, QPixmap, QRegion, QTextCursor
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGroupBox,
+                               QHBoxLayout, QLabel, QMainWindow,
                                QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QSplitterHandle,
                                QToolButton, QVBoxLayout, QWidget)
+from shiboken6 import isValid
 
+from .recording import Recording
 from .session import Status, run_session
+from .session_stats import SessionStats
+from .stabilizer import Settings
+from .statistics_window import StatisticsDialog, choose_save, save_utf8
 from .wasapi import available_outputs
 
 
@@ -56,10 +63,12 @@ class _ResizeBorder(QWidget):
 
     def update_mask(self):
         panel = self.parentWidget()
+        if panel is None or not isValid(panel):
+            return
         inside = self.rect().adjusted(RESIZE_MARGIN, RESIZE_MARGIN, -RESIZE_MARGIN, -RESIZE_MARGIN)
         region = QRegion(self.rect()).subtracted(QRegion(inside))
         for control in self.controls:
-            if control.isVisibleTo(panel):
+            if isValid(control) and control.isVisibleTo(panel):
                 rect = QRect(control.mapTo(panel, QPoint()), control.size())
                 region -= QRegion(rect)
         self.setMask(region)
@@ -100,6 +109,55 @@ class _ResizeBorder(QWidget):
 class _Transcript(QPlainTextEdit):
     """Keep the newest line in view when resizing a live, bottom-scrolled transcript."""
 
+    painted = Signal()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        self.painted.emit()
+
+    def show_text(self, current):
+        """Edit the changed range and retain the reading position and selection."""
+        previous = self.toPlainText()
+        if current == previous:
+            return False
+        scroll = self.verticalScrollBar()
+        position = scroll.value()
+        following = position == scroll.maximum()
+        selection = self.textCursor()
+        anchor, caret = selection.anchor(), selection.position()
+        start = 0
+        for left, right in zip(previous, current):
+            if left != right:
+                break
+            start += 1
+        end = 0
+        for left, right in zip(reversed(previous[start:]), reversed(current[start:])):
+            if left != right:
+                break
+            end += 1
+        # Python indexes code points. Qt positions count UTF-16 units.
+        start_qt = len(previous[:start].encode('utf-16-le')) // 2
+        end_qt = len(previous[:len(previous) - end].encode('utf-16-le')) // 2
+        replacement = current[start:len(current) - end]
+        replacement_end = start_qt + len(replacement.encode('utf-16-le')) // 2
+
+        def after_edit(index):
+            if index <= start_qt:
+                return index
+            if index >= end_qt:
+                return index + replacement_end - end_qt
+            return replacement_end
+
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(start_qt)
+        cursor.setPosition(end_qt, QTextCursor.MoveMode.KeepAnchor)
+        cursor.insertText(replacement)
+        selection.setPosition(after_edit(anchor))
+        selection.setPosition(after_edit(caret), QTextCursor.MoveMode.KeepAnchor)
+        self.setTextCursor(selection)
+        scroll.setValue(scroll.maximum() if following else position)
+        return True
+
     def resizeEvent(self, event):
         scrollbar = self.verticalScrollBar()
         at_bottom = scrollbar.value() == scrollbar.maximum()
@@ -135,21 +193,29 @@ class _TextSplitter(QSplitter):
 
 
 class CaptionWindow(QMainWindow):
-    """Manage a single capture, keeping history and provisional text independent."""
+    """Manage capture and recording with one projection for both transcript panes."""
 
     worker_status = Signal(object)
     worker_text = Signal(object)
     worker_done = Signal()
     widget_updated = Signal(object, object)
+    recording_done = Signal(str)
 
-    def __init__(self, weights, *, enumerate_outputs=available_outputs):
+    def __init__(self, weights, *, enumerate_outputs=available_outputs, preferences=None):
         super().__init__()
         self.weights = weights
         self.enumerate_outputs = enumerate_outputs
+        self.preferences = preferences if preferences is not None else QSettings('Audio', 'Captions')
         self.stop = None
         self.closing = False
         self.phase = 'stopped'
         self.fault = ''
+        self.stats = None
+        self._rows = {}
+        self._session_number = 0
+        self._draft_height = 0
+        self._recording = self._recording_input = None
+        self._recording_warning = None
         self.setWindowTitle('Английские субтитры')
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.FramelessWindowHint)
         self.setMinimumSize(230, 120)
@@ -163,7 +229,8 @@ class CaptionWindow(QMainWindow):
         header = QHBoxLayout()
         header.setSpacing(4)
         layout.addLayout(header)
-        self.menu_button = QToolButton(text='☰')
+        self.menu_button = QToolButton()
+        self.menu_button.setIcon(self._menu_icon())
         self.menu_button.setAccessibleName('Меню')
         self.menu_button.setToolTip('Меню')
         self.menu_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -171,6 +238,9 @@ class CaptionWindow(QMainWindow):
         self.menu_button.setStyleSheet('QToolButton::menu-indicator { image: none; }')
         self.menu = QMenu(self.menu_button)
         self.menu.addAction('Настройки…', self.open_settings)
+        self.menu.addAction('Статистика…', self.open_statistics)
+        self.record_action = self.menu.addAction('Начать запись аудио…', self.toggle_recording)
+        self.menu.addSeparator()
         self.export_action = self.menu.addAction('Экспорт…', self.export_transcript)
         self.reset_action = self.menu.addAction('Сброс', self.reset_transcript)
         self.menu.aboutToShow.connect(self._prepare_menu)
@@ -180,6 +250,13 @@ class CaptionWindow(QMainWindow):
         title = _DragTitle('Субтитры')
         title.setContentsMargins(3, 0, 0, 0)
         header.addWidget(title, 1)
+        self.record_button = QPushButton('● REC')
+        self.record_button.setAccessibleName('Остановить запись аудио')
+        self.record_button.setToolTip('Идёт запись MP3. Нажмите, чтобы остановить запись.')
+        self.record_button.setStyleSheet(FAULT_STYLE)
+        self.record_button.clicked.connect(self.stop_recording)
+        self.record_button.hide()
+        header.addWidget(self.record_button)
         self.toggle = QPushButton('Старт')
         self.toggle.setMinimumWidth(self.toggle.fontMetrics().horizontalAdvance('Старт') + 28)
         self.toggle.clicked.connect(self.toggle_capture)
@@ -193,12 +270,13 @@ class CaptionWindow(QMainWindow):
         self.menu_button.setFixedSize(control_height, control_height)
         self.close_button.setFixedSize(control_height, control_height)
         self.toggle.setFixedHeight(control_height)
+        self.record_button.setFixedHeight(control_height)
 
         self._build_settings()
 
         self.history = _Transcript(readOnly=True)
-        self.history.setAccessibleName('Подтверждённые субтитры')
-        self.history.setPlaceholderText('Здесь появятся подтверждённые субтитры.')
+        self.history.setAccessibleName('Текст субтитров')
+        self.history.setPlaceholderText('Здесь появятся субтитры.')
         self.history.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.history.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
         self.history.setTabChangesFocus(True)
@@ -219,21 +297,39 @@ class CaptionWindow(QMainWindow):
         divider.setAccessibleName('Высота полей субтитров')
         divider.setToolTip('Потяните вверх или вниз, чтобы изменить высоту полей')
         divider.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.border = _ResizeBorder(panel, (self.menu_button, self.toggle, self.close_button, divider,
+        self.border = _ResizeBorder(panel, (self.menu_button, self.record_button, self.toggle, self.close_button, divider,
                                            self.history.verticalScrollBar(), self.draft.verticalScrollBar()))
         self.splitter.splitterMoved.connect(self.border.update_mask)
 
-        self.setTabOrder(self.menu_button, self.toggle)
+        self.setTabOrder(self.menu_button, self.record_button)
+        self.setTabOrder(self.record_button, self.toggle)
         self.setTabOrder(self.toggle, self.close_button)
         self.setTabOrder(self.close_button, self.history)
         self.setTabOrder(self.history, divider)
         self.worker_status.connect(self.on_status, Qt.ConnectionType.QueuedConnection)
         self.worker_text.connect(self.on_text, Qt.ConnectionType.QueuedConnection)
         self.worker_done.connect(self.on_done, Qt.ConnectionType.QueuedConnection)
+        self.recording_done.connect(self.on_recording_done, Qt.ConnectionType.QueuedConnection)
+        self.history.painted.connect(self._count_paint)
+        self.draft.painted.connect(self._count_paint)
+        self.statistics = StatisticsDialog(self)
         self.resize(560, 230)
-        self.splitter.setSizes([145, 2 * self.draft.fontMetrics().lineSpacing() + 13])
+        self._draft_height = 2 * self.draft.fontMetrics().lineSpacing() + 13
+        self.splitter.setSizes([145, self._draft_height])
+        if not self.show_draft.isChecked():
+            self.draft.hide()
         self.border.setGeometry(panel.rect())
         self.refresh_outputs()
+
+    def _menu_icon(self):
+        # Draw the menu glyph independently of font fallback in a narrow header.
+        pixmap = QPixmap(16, 16)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        with QPainter(pixmap) as painter:
+            painter.setPen(self.palette().color(QPalette.ColorRole.ButtonText))
+            for y in (4, 8, 12):
+                painter.drawLine(3, y, 12, y)
+        return QIcon(pixmap)
 
     def _build_settings(self):
         self.settings = QDialog(self)
@@ -253,9 +349,66 @@ class CaptionWindow(QMainWindow):
         self.refresh = QPushButton('Обновить')
         self.refresh.clicked.connect(self.refresh_outputs)
         output_row.addWidget(self.refresh)
+        self.show_draft = QCheckBox('Показывать окно гипотез')
+        self.show_draft.setChecked(self.preferences.value('draft-visible', True, type=bool))
+        self.show_draft.toggled.connect(self._show_draft)
+        settings_layout.addWidget(self.show_draft)
+        self.experimental = QGroupBox('Экспериментальные настройки')
+        form = QFormLayout(self.experimental)
+        self.mode = QComboBox()
+        self.mode.addItem('Мягкая стабилизация', False)
+        self.mode.addItem('Ожидание финала', True)
+        self.confirmations = QComboBox()
+        self.portion = QComboBox()
+        for number in (2, 3):
+            self.confirmations.addItem(str(number), number)
+        for number in (1, 2, 3):
+            self.portion.addItem(str(number), number)
+        for control, key, default in ((self.mode, 'final-only', False),
+                                      (self.confirmations, 'confirmations', 2), (self.portion, 'portion', 3)):
+            index = control.findData(self.preferences.value(key, default, type=type(default)))
+            control.setCurrentIndex(index if index >= 0 else control.findData(default))
+            control.currentIndexChanged.connect(lambda _, box=control, name=key:
+                                                self.preferences.setValue(name, box.currentData()))
+        self.timer = QCheckBox('Переносить неполную порцию через 1 с')
+        self.timer.setChecked(self.preferences.value('portion-timer', True, type=bool))
+        self.timer.toggled.connect(lambda value: self.preferences.setValue('portion-timer', value))
+        form.addRow('&Режим', self.mode)
+        form.addRow('&Подтверждения', self.confirmations)
+        form.addRow('Слов в порции', self.portion)
+        form.addRow(self.timer)
+        self.mode.currentIndexChanged.connect(self._enable_soft_options)
+        self._enable_soft_options()
+        settings_layout.addWidget(self.experimental)
+        settings_layout.addWidget(QLabel('Режим распознавания применяется при следующем запуске.'))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.button(QDialogButtonBox.StandardButton.Close).setText('Закрыть')
         buttons.rejected.connect(self.settings.reject)
         settings_layout.addWidget(buttons)
+
+    def _enable_soft_options(self):
+        for control in (self.confirmations, self.portion, self.timer):
+            control.setEnabled(not self.mode.currentData())
+
+    def _show_draft(self, shown):
+        self.preferences.setValue('draft-visible', shown)
+        if shown:
+            self.draft.show()
+            available = self.splitter.height() - DIVIDER_HEIGHT
+            self.splitter.setSizes([max(self.history.minimumHeight(), available - self._draft_height),
+                                    self._draft_height])
+        else:
+            self._draft_height = self.splitter.sizes()[1] or self._draft_height
+            if self.splitter.handle(1).hasFocus():
+                self.history.setFocus()
+            self.draft.hide()
+        self.border.update_mask()
+
+    @Slot()
+    def open_statistics(self):
+        self.statistics.show()
+        self.statistics.raise_()
+        self.statistics.activateWindow()
 
     @Slot()
     def open_settings(self):
@@ -263,27 +416,28 @@ class CaptionWindow(QMainWindow):
 
     @Slot()
     def _prepare_menu(self):
-        self.export_action.setEnabled(not self.history.document().isEmpty())
-        self.reset_action.setEnabled(self.export_action.isEnabled() or not self.draft.document().isEmpty())
+        self.export_action.setEnabled(any(row.final and row.top for row in self._rows.values()))
+        self.reset_action.setEnabled(not self.history.document().isEmpty() or not self.draft.document().isEmpty())
+        recording = self._recording_input is not None
+        self.record_action.setText('Остановить запись' if recording else 'Начать запись аудио…')
+        self.record_action.setEnabled(recording or (self._recording is None and self._can_record()))
 
     @Slot()
     def export_transcript(self):
         """Save a snapshot of the confirmed text to a user-selected UTF-8 file."""
-        transcript = self.history.toPlainText()
+        transcript = '\n'.join(row.top for row in self._ordered_rows() if row.final and row.top)
         if not transcript:
             return
         destination, _ = QFileDialog.getSaveFileName(self, 'Экспорт расшифровки', 'transcript.txt',
                                                      'Текстовые файлы (*.txt)')
         if not destination:
             return
-        data = (transcript + '\n').encode('utf-8')
-        file = QSaveFile(destination)
-        if not file.open(QIODevice.OpenModeFlag.WriteOnly) or file.write(data) != len(data) or not file.commit():
-            QMessageBox.warning(self, 'Ошибка экспорта', file.errorString())
+        save_utf8(self, destination, transcript + '\n')
 
     @Slot()
     def reset_transcript(self):
         """Clear both display fields. New recognition events can still arrive."""
+        self._rows.clear()
         self.history.clear()
         self.draft.clear()
 
@@ -333,19 +487,25 @@ class CaptionWindow(QMainWindow):
 
     def start_capture(self, output, **test_options):
         """Start a fresh session; test sources and observers are explicit injections."""
-        if self.stop is not None:
+        if self.stop is not None or self._recording is not None:
             raise RuntimeError('Захват уже запущен.')
         self.stop = Event()
         self.fault = ''
-        self.draft.clear()
+        self._session_number += 1
+        self.capture_output = output
+        settings = test_options.pop('settings', Settings(self.confirmations.currentData(), self.portion.currentData(),
+                                                         self.timer.isChecked(), self.mode.currentData()))
+        self.stats = SessionStats(settings, perf_counter_ns(), output)
+        self.experimental.setEnabled(False)
         self.output.setEnabled(False)
         self.refresh.setEnabled(False)
         self.on_status(Status('loading'))
-        Thread(target=self._run_capture, args=(output, self.stop, test_options), name='captions').start()
+        Thread(target=self._run_capture, args=(output, self.stop, settings, test_options), name='captions').start()
 
-    def _run_capture(self, output, stop, test_options):
+    def _run_capture(self, output, stop, settings, test_options):
         try:
-            run_session(output, self.weights, stop, self.worker_status.emit, self.worker_text.emit, **test_options)
+            run_session(output, self.weights, stop, self.worker_status.emit, self.worker_text.emit,
+                        settings=settings, record_pcm=self._record_pcm, **test_options)
         except Exception as error:
             self.worker_status.emit(Status('error', str(error)))
         finally:
@@ -355,7 +515,86 @@ class CaptionWindow(QMainWindow):
         """Signal the worker; final text continues to arrive until it closes."""
         if self.stop is not None and not self.stop.is_set():
             self.stop.set()
+            self.stop_recording()
             self.on_status(Status('finishing'))
+
+    def _can_record(self):
+        return (self.stop is not None and not self.stop.is_set() and not self.fault
+                and self.phase in ('waiting', 'listening'))
+
+    @Slot()
+    def toggle_recording(self):
+        if self._recording_input is not None:
+            self.stop_recording()
+            return
+        if self._recording is not None or not self._can_record():
+            return
+        session = self.stop
+        destination = choose_save(self, 'Записать звук выбранного выхода', 'captions.mp3', 'MP3 (*.mp3)', 'mp3')
+        if not destination or self.stop is not session or not self._can_record():
+            return
+        if Path(destination).suffix.lower() != '.mp3':
+            QMessageBox.warning(self, 'Запись MP3', 'Выберите имя файла с расширением .mp3.')
+            return
+        self._start_recording(Path(destination))
+
+    def _start_recording(self, destination):
+        output = self.capture_output
+        sink = Recording(destination, output.rate, output.channels, self.recording_done.emit)
+        sink.start()
+        self._recording = sink
+        self._recording_input = (sink, perf_counter_ns(), output.rate, output.channels * 2)
+        self.record_button.setText('● REC')
+        self.record_button.setAccessibleName('Остановить запись аудио')
+        self.record_button.setEnabled(True)
+        self.record_button.show()
+
+    def _record_pcm(self, data, arrived):
+        """Capture callback reads the current sink and rejects audio from before activation."""
+        active = self._recording_input
+        if active is not None and arrived >= active[1]:
+            sink, started, rate, frame_bytes = active
+            # The callback timestamp is the observed end of the PCM block. Slice
+            # at the first complete frame at or after activation.
+            after = (arrived - started) * rate // 1_000_000_000
+            if after:
+                sink.offer(data[-after * frame_bytes:])
+
+    @Slot()
+    def stop_recording(self):
+        active = self._recording_input
+        if active is not None:
+            self._recording_input = None
+            active[0].stop()
+            if self.record_button.hasFocus():
+                self.menu_button.setFocus()
+            self.record_button.setText('MP3…')
+            self.record_button.setAccessibleName('Завершение записи MP3')
+            self.record_button.setEnabled(False)
+
+    @Slot(str)
+    def on_recording_done(self, error):
+        was_focused = self.record_button.hasFocus()
+        self._recording_input = self._recording = None
+        self.record_button.hide()
+        if was_focused:
+            self.menu_button.setFocus()
+        self._update_toggle()
+        if error:
+            message = QMessageBox(QMessageBox.Icon.Warning, 'Ошибка записи MP3', error,
+                                  QMessageBox.StandardButton.Ok, self)
+            message.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            if self.closing:
+                self._recording_warning = message
+                message.finished.connect(self._recording_warning_closed)
+            message.show()
+        if self.closing and self.stop is None:
+            self.close()
+
+    def _recording_warning_closed(self):
+        self._recording_warning = None
+        if self.closing and self.stop is None:
+            self.close()
 
     @Slot(object)
     def on_status(self, status):
@@ -369,6 +608,9 @@ class CaptionWindow(QMainWindow):
         self.phase = status.phase
         if status.gap or status.phase in ('lost', 'error'):
             self.fault = message
+            self.stop_recording()
+        if self.stats is not None and self.stats.ended is None:
+            self.stats.observe_status(status)
         message = self.fault or message
         self.toggle.setAccessibleDescription(message)
         self.toggle.setToolTip(f'{message}\nОчередь: {status.pending} блоков · старейший {status.oldest_ms:.0f} мс')
@@ -383,47 +625,50 @@ class CaptionWindow(QMainWindow):
         if running:
             self.toggle.setEnabled(self.phase not in ('finishing', 'lost', 'error'))
         else:
-            self.toggle.setEnabled(bool(self.output.count() or self.fault))
+            self.toggle.setEnabled(self._recording is None and bool(self.output.count() or self.fault))
+
+    def _ordered_rows(self):
+        return [self._rows[key] for key in sorted(self._rows,
+                key=lambda key: (key[0], self._rows[key].start_s, key[1]))]
+
+    def _count_paint(self):
+        if self.stats is not None and self.stats.ended is None:
+            self.stats.paints += 1
 
     @Slot(object)
     def on_text(self, update):
-        """Preserve selection and scroll to new confirmed text without taking focus."""
-        if update.confirmed:
-            scrollbar = self.history.verticalScrollBar()
-            selection = self.history.textCursor()
-            anchor, cursor_position = selection.anchor(), selection.position()
-            has_selection = selection.hasSelection()
-            tail = QTextCursor(self.history.document())
-            tail.movePosition(QTextCursor.MoveOperation.End)
-            tail.beginEditBlock()
-            for line in update.confirmed:
-                if not self.history.document().isEmpty():
-                    tail.insertBlock()
-                tail.insertText(line)
-            tail.endEditBlock()
-            if has_selection:
-                selection.setPosition(anchor)
-                selection.setPosition(cursor_position, QTextCursor.MoveMode.KeepAnchor)
-                self.history.setTextCursor(selection)
-            scrollbar.setValue(scrollbar.maximum())
-        if self.draft.toPlainText() != update.provisional:
-            self.draft.setPlainText(update.provisional)
-            self.draft.verticalScrollBar().setValue(self.draft.verticalScrollBar().maximum())
+        """Apply both panes in one Qt event from the same ordered line states."""
+        for key in update.removed:
+            self._rows.pop((self._session_number, key), None)
+        for row in update.lines:
+            self._rows[self._session_number, row.line_id] = row
+        ordered = self._ordered_rows()
+        upper = self.history.show_text('\n'.join(row.top for row in ordered if row.top))
+        lower = self.draft.show_text('\n'.join(row.tail for row in ordered if row.tail))
+        if self.stats is not None and self.stats.ended is None:
+            self.stats.observe_text(update)
+            self.stats.upper_updates += upper
+            self.stats.lower_updates += lower
         self.widget_updated.emit(update, perf_counter_ns())
 
     @Slot()
     def on_done(self):
+        self.stop_recording()
+        if self.stats is not None:
+            self.stats.ended = perf_counter_ns()
         self.stop = None
         self._update_toggle()
         self.output.setEnabled(True)
         self.refresh.setEnabled(True)
+        self.experimental.setEnabled(True)
         if self.closing:
             self.close()
 
     def closeEvent(self, event):
-        if self.stop is None:
+        if self.stop is None and self._recording is None and self._recording_warning is None:
             super().closeEvent(event)
         else:
             self.closing = True
             self.stop_capture()
+            self.stop_recording()
             event.ignore()
