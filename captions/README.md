@@ -1,8 +1,10 @@
-# Локальные английские субтитры для Windows
+# Локальные субтитры для Windows
 
 Откройте [Start-Captions.cmd](../Start-Captions.cmd) и нажмите **Старт**. По умолчанию выбран текущий выход Windows. Другой выход можно выбрать через меню **☰ → Настройки**. **Стоп** завершает обработку принятых блоков. При сбое кнопка становится красной, а подсказка объясняет причину. Красный **Стоп** возвращает кнопку запуска после завершения потока. Если список выходов пуст, он открывает настройки, где можно нажать **Обновить**.
 
-Звук всех приложений на выбранном выходе попадает в субтитры. Распознавание работает локально. Начало текущей реплики появляется вверху порциями и может уточниться до финала Moonshine. Продолжение видно внизу. Если гипотеза расходится с верхом, продолжение этой реплики временно скрывается. Верх следует за новым текстом, пока полоса прокрутки находится внизу. Скопируйте выделенный фрагмент через `Ctrl+C`.
+Звук всех приложений на выбранном выходе попадает в субтитры. Распознавание и перевод работают локально. Начало текущей реплики появляется вверху порциями и может уточниться до финала Moonshine. Продолжение видно внизу на английском. Если гипотеза расходится с верхом, продолжение этой реплики временно скрывается. Верх следует за новым текстом, пока полоса прокрутки находится внизу. Скопируйте выделенный фрагмент через `Ctrl+C`.
+
+Кнопки **EN**, **RU** и **EN+RU** переключают язык верхней области вместе с историей. В **EN** виден оригинал и перевод готовится в фоне. В **RU** виден перевод. При исправлении английского текста только затронутая русская фраза временно заменяется на «Уточняется…». В **EN+RU** перевод расположен сразу под своей английской фразой. При запуске впервые выбран EN+RU. В следующий раз открывается последний режим. Экспорт всегда сохраняет финальные английские строки.
 
 Флажок **☰ → Настройки → Показывать окно гипотез** скрывает нижнее поле и запоминается между запусками. Потяните разделитель для изменения высоты полей. С клавиатуры выберите разделитель через `Tab` и используйте стрелки `↑` и `↓`. Экспериментальные настройки меняют число подтверждений, размер порции и таймер. В режиме «Ожидание финала» верх показывает завершённые строки. Эти параметры применяются при следующем **Старте**.
 
@@ -28,6 +30,33 @@ $python = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'
 
 Ожидается локальная модель Moonshine Medium Streaming English `quantized_26_11_02`. На целевом ПК она лежит в `D:\AI\models\Moonshine\download.moonshine.ai\model\medium-streaming-en\quantized_26_11_02`. Для другой папки передайте `.\Start-Captions.cmd --model-dir "D:\path\to\model"`. [Подготовка модели](../docs/reports/REPORT_001_00_moonshine_first_test.md)
 
+Для перевода используются веса QuickMT из `.cache/task-005/models/quickmt`. Если веса уже есть в другой папке, передайте `.\Start-Captions.cmd --quickmt-model-dir "D:\path\to\quickmt"`. Нужны файлы `config.json`, `model.bin`, `source_vocabulary.json`, `target_vocabulary.json`, `src.spm.model` и `tgt.spm.model`.
+
+При первой установке можно скачать закреплённую ревизию существующим скриптом. Этому шагу нужны интернет и `huggingface_hub`. Последующие запуски читают веса из локальной папки.
+
+```powershell
+$python = '.\.cache\task-003\venv\Scripts\python.exe'
+& $python -m pip install 'huggingface_hub==2.8.0'
+& $python -B experiments/asr_long_benchmark/fetch_translation_models.py .cache/task-005/models quickmt --revision c1d88c45631270d507ec1a5bf6da1a0813f85cc1
+.\Start-Captions.cmd
+```
+
+**Атрибуция модели** QuickMT EN→RU, QuickMT, CTranslate2 INT8, ревизия `c1d88c45631270d507ec1a5bf6da1a0813f85cc1`, [модель QuickMT](https://huggingface.co/quickmt/quickmt-en-ru/tree/c1d88c45631270d507ec1a5bf6da1a0813f85cc1), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+
+Если QuickMT не загрузилась, окно показывает причину и сохраняет доступ к английскому тексту. После восстановления файлов или зависимостей нажмите **Повторить**. Для запуска прежнего английского режима используйте `.\Start-Captions.cmd --translation off`. Параметр `--translation final` оставляет ранний английский текст и переводит только по финалам Moonshine.
+
+На машине, где уже собраны окружения TASK_003 и TASK_005, можно запустить окно без установки пакетов. Следующая команда подключает к процессу субтитров ранее проверенные локальные зависимости из TASK_005. Она рассчитана на существующие окружения этого проекта.
+
+```powershell
+$captionsPreviousPythonPath = $env:PYTHONPATH
+try {
+    $env:PYTHONPATH = (Resolve-Path '.\.cache\task-005\venv\Lib\site-packages').Path
+    .\Start-Captions.cmd
+} finally {
+    $env:PYTHONPATH = $captionsPreviousPythonPath
+}
+```
+
 ## Проверка на тестовом материале
 
 Команды ниже используют подготовленные WAV из TASK_002. Нужен `ffmpeg` в `PATH`. Закончите звонки и остановите другие источники звука на выбранном выходе перед прогоном `loopback`. Результат содержит метрики в JSON. Снимок окна сохраняется только при явном `--snapshot`.
@@ -47,4 +76,18 @@ $python = '.\.cache\task-003\venv\Scripts\python.exe'
 ```powershell
 & $python -B experiments/asr_long_benchmark/demo_stabilization.py
 & $python -B experiments/asr_long_benchmark/compare_stabilization.py
+```
+
+Для сравнения трёх способов запуска на одном WAV используйте один и тот же темп воспроизведения. `--direct-rate` явно задаёт частоту прямой подачи PCM без открытия звукового устройства. Если нужен только файловый прогон с отрисовкой Qt, задайте `QT_QPA_PLATFORM=offscreen` в терминале, из которого запускаете эти команды.
+
+```powershell
+& $python -B -m captions.benchmark direct nastasia --direct-rate 48000 --limit 38 --translation off --report .cache/task-009/live/nastasia-off.json
+& $python -B -m captions.benchmark direct nastasia --direct-rate 48000 --limit 38 --translation final --report .cache/task-009/live/nastasia-final.json
+& $python -B -m captions.benchmark direct nastasia --direct-rate 48000 --limit 38 --translation early --report .cache/task-009/live/nastasia-early.json
+```
+
+Чтобы увидеть раннюю русскую строку и переключения EN → RU → EN+RU в одной истории, запустите команду в обычном терминале Windows без настройки `QT_QPA_PLATFORM=offscreen`. Вместо захвата звонка программа подаёт синтетическую запись напрямую в Moonshine. По окончании отрывка демонстрационное окно закроется.
+
+```powershell
+& $python -B -m captions.benchmark direct nastasia --direct-rate 16000 --limit 24 --translation early --demo-modes --report .cache/task-009/live/demo.json
 ```

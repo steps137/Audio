@@ -4,11 +4,14 @@ Only aggregate JSON and an explicitly requested window snapshot leave memory.
 """
 
 import argparse
+from bisect import bisect_left
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 import json
 from pathlib import Path
 from queue import SimpleQueue
+from tempfile import TemporaryDirectory
 import subprocess
 import sys
 from threading import Event, Thread
@@ -17,11 +20,12 @@ from time import perf_counter_ns, sleep
 import numpy as np
 import psutil
 import pyaudiowpatch as pa
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QSettings, QTimer
 from PySide6.QtWidgets import QApplication
 
 from .session import MODEL, NANOSECONDS
-from .wasapi import BLOCK_SECONDS, available_outputs
+from .quickmt import DEFAULT_MODEL, QuickMT
+from .wasapi import BLOCK_SECONDS, Output, available_outputs
 from .window import CaptionWindow
 
 
@@ -48,6 +52,12 @@ class _Run:
         self.lines = {}
         self.statuses = []
         self.cpu_samples = []
+        self.upper_events = []
+        self.mt_computed = []
+        self.mt_rendered = []
+        self.mt_unpainted = {}
+        self.mt_errors = []
+        self.mt_queue = []
         self.stop_sampler = Event()
         self.done = SimpleQueue()
         self.started_ns = None
@@ -74,6 +84,60 @@ class _Run:
             self.lines[line.line_id] = line
         text = ' '.join(part for line in self.ordered_lines() for part in (line.top, line.tail) if part)
         self.events.append((text, update, timestamp))
+        top = ' '.join(line.top for line in self.ordered_lines() if line.top)
+        if not self.upper_events or self.upper_events[-1][0] != top:
+            self.upper_events.append((top, timestamp))
+
+    def translation_computed(self, result):
+        if result.error:
+            self.mt_errors.append(result.error)
+        elif result.request is not None:
+            self.mt_computed.append(result)
+
+    def translation_rendered(self, result, now):
+        request = result.request
+        if request is None or result.error:
+            return
+        row = dict(key=request.key, english=request.english, russian=result.russian,
+                   ready_ns=result.finished_ns, render_ns=now, paint_ns=None)
+        self.mt_rendered.append(row)
+        self.mt_unpainted[request.key] = row
+
+    def translation_painted(self, window):
+        if self.mt_unpainted:
+            now = perf_counter_ns()
+            current = {block.key: block.russian for block in window.translation.blocks}
+            for key, row in self.mt_unpainted.items():
+                if current.get(key) == row['russian']:
+                    row['paint_ns'] = now
+            self.mt_unpainted.clear()
+
+    def translation_summary(self, window):
+        blocks = window.translation.blocks if window.translation is not None else ()
+        # Qt posts requests while processing a packet, before widget_updated.
+        widget_times = [shown for _, _, shown in self.events]
+        to_queue = []
+        for reply in self.mt_computed:
+            packet = bisect_left(widget_times, reply.queued_ns)
+            if packet < len(self.events):
+                delay = reply.queued_ns - self.events[packet][1].event_ns
+                if delay >= 0:
+                    to_queue.append(delay / NANOSECONDS)
+        return dict(
+            computed_replies=len(self.mt_computed), document_replies=len(self.mt_rendered),
+            painted_replies=sum(r['paint_ns'] is not None for r in self.mt_rendered),
+            event_to_queue_s=summarize_seconds(to_queue),
+            compute_s=summarize_seconds([(r.finished_ns - r.started_ns) / NANOSECONDS for r in self.mt_computed]),
+            queued_to_start_s=summarize_seconds([(r.started_ns - r.queued_ns) / NANOSECONDS for r in self.mt_computed]),
+            reply_to_document_s=summarize_seconds([(r['render_ns'] - r['ready_ns']) / NANOSECONDS for r in self.mt_rendered]),
+            document_to_paint_s=summarize_seconds([(r['paint_ns'] - r['render_ns']) / NANOSECONDS
+                                                   for r in self.mt_rendered if r['paint_ns'] is not None]),
+            max_pending=max((n for n, _, _ in self.mt_queue), default=0),
+            max_pending_age_ms=max((age for _, _, age in self.mt_queue), default=0),
+            unresolved_blocks=sum(block.state != 'ready' for block in blocks),
+            final_blocks=[dict(key=block.key, english=block.english, russian=block.russian) for block in blocks],
+            errors=self.mt_errors, rendered=self.mt_rendered,
+        )
 
     def ordered_lines(self):
         return sorted(self.lines.values(), key=lambda line: (line.start_s, line.line_id))
@@ -147,9 +211,10 @@ class _Run:
             if alignment and alignment['validated']:
                 origin = alignment['reference_start_ns']
 
-        if voice == 'nastasia' and origin and not self.errors and (self.mode == 'direct' or (
+        upper_metrics = None
+        if voice in ('nastasia', 'ernesto') and origin and not self.errors and (self.mode == 'direct' or (
                 alignment and alignment['validated'])) and self.events:
-            raw = json.loads((ASSETS / 'nastasia.elevenlabs_alignment.json').read_text(encoding='utf-8'))
+            raw = json.loads((ASSETS / f'{voice}.elevenlabs_alignment.json').read_text(encoding='utf-8'))
             windows = word_windows(' '.join(reference), raw['alignment'])
             for text, update, display in self.events:
                 seconds = (display - origin) / NANOSECONDS
@@ -157,6 +222,10 @@ class _Run:
                 word_events.append({'text': text, 'wall_s': seconds, 'audio_end_s': audio_end})
             word_metrics = visibility(windows, final, word_events)
             word_metrics.pop('matches')
+            upper_metrics = visibility(windows, final, [{
+                'text': text, 'wall_s': (shown - origin) / NANOSECONDS,
+                'audio_end_s': (shown - origin) / NANOSECONDS,
+            } for text, shown in self.upper_events])
         else:
             word_metrics = None
 
@@ -179,7 +248,8 @@ class _Run:
                                                     for _, arrived, taken in self.blocks]),
                 'captured_audio_s': sum(size for size, _, _ in self.blocks) / self.output.rate,
                 'mean_host_cpu_pct': cpu, 'peak_sampled_rss_mib': max((s[2] for s in measured), default=0) / 2**20,
-                'word_widget_latency_s': word_metrics}
+                'word_widget_latency_s': word_metrics, 'upper_word_latency_s': upper_metrics,
+                'audio_origin_ns': origin}
 
 
 def _align_capture(speech, recorded, blocks, rate):
@@ -225,55 +295,94 @@ def _align_capture(speech, recorded, blocks, rate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=('direct', 'loopback'))
-    parser.add_argument('voice', choices=('english_us', 'nastasia'))
+    parser.add_argument('voice', choices=('english_us', 'nastasia', 'ernesto'))
     parser.add_argument('--output', help='Unambiguous substring of the WASAPI output name')
+    parser.add_argument('--direct-rate', type=int, help='Direct PCM sample rate without enumerating an audio device')
     parser.add_argument('--model-dir', type=Path, default=MODEL)
     parser.add_argument('--report', type=Path, required=True)
     parser.add_argument('--snapshot', type=Path)
+    parser.add_argument('--demo-modes', action='store_true', help='Show EN, RU and both during the same replay')
     parser.add_argument('--pause', action='store_true', help='Suspend real playback for two seconds')
     parser.add_argument('--limit', type=float, help='Short smoke run; full-reference WER is omitted')
+    parser.add_argument('--repeat', type=int, default=1, help='Repeat the same WAV for a sustained test')
+    parser.add_argument('--translation', choices=('off', 'final', 'early'), default='off')
+    parser.add_argument('--quickmt-model-dir', type=Path, default=DEFAULT_MODEL)
+    parser.add_argument('--quickmt-threads', type=int, default=4)
+    parser.add_argument('--quickmt-beam-size', type=int, default=2)
     args = parser.parse_args()
     if args.pause and args.mode != 'loopback':
         parser.error('--pause requires loopback')
-    outputs = available_outputs()
-    selected = [item for item in outputs if args.output.casefold() in item.name.casefold()] if args.output else [
-        item for item in outputs if item.default]
-    if len(selected) != 1:
-        parser.error('choose a unique WASAPI output: ' + ', '.join(item.name for item in outputs))
-    output = selected[0]
-    if args.mode == 'direct':
-        output = replace(output, channels=1)
+    if min(args.repeat, args.quickmt_threads, args.quickmt_beam_size) < 1:
+        parser.error('repeat, QuickMT threads and beam size must be positive')
+    if args.direct_rate is not None:
+        if args.mode != 'direct' or args.output or args.direct_rate < 1:
+            parser.error('--direct-rate requires direct mode, a positive rate and no --output')
+        output = Output('Synthetic PCM', -1, -1, args.direct_rate, 1, 1, True)
+    else:
+        outputs = available_outputs()
+        selected = [item for item in outputs if args.output.casefold() in item.name.casefold()] if args.output else [
+            item for item in outputs if item.default]
+        if len(selected) != 1:
+            parser.error('choose a unique WASAPI output: ' + ', '.join(item.name for item in outputs))
+        output = replace(selected[0], channels=1) if args.mode == 'direct' else selected[0]
     duration = ['-t', str(args.limit)] if args.limit else []
     command = ['ffmpeg', '-nostdin', '-v', 'error', '-i', str(ASSETS / f'{args.voice}.wav'), *duration,
                '-ac', '1', '-ar', str(output.rate), '-f', 's16le', '-']
     speech = np.frombuffer(subprocess.run(command, capture_output=True, check=True).stdout, dtype='<i2')
     if not len(speech):
         parser.error('No audio in fixture')
+    if args.repeat > 1:
+        speech = np.tile(np.concatenate((speech, np.zeros(output.rate, dtype='<i2'))), args.repeat)
     reference = [line.strip() for line in (ASSETS / 'reference.txt').read_text(encoding='utf-8').splitlines()
                  if line.strip()]
     run = _Run(args.mode, output, speech, args.pause)
     app = QApplication(sys.argv[:1])
-    window = CaptionWindow(args.model_dir, enumerate_outputs=lambda: [output])
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    settings = TemporaryDirectory(prefix='caption-benchmark-', dir=args.report.parent)
+    preferences = QSettings(str(Path(settings.name) / 'preferences.ini'), QSettings.Format.IniFormat)
+    window = CaptionWindow(args.model_dir, enumerate_outputs=lambda: [output], preferences=preferences,
+                           translation_policy=args.translation, translator_factory=partial(
+                               QuickMT, args.quickmt_model_dir, args.quickmt_threads, args.quickmt_beam_size))
+    window.set_translation_mode('EN' if args.translation == 'off' else 'EN+RU')
     window.widget_updated.connect(run.widget)
+    window.translation_computed.connect(run.translation_computed)
+    window.translation_rendered.connect(run.translation_rendered)
+    window.history.painted.connect(partial(run.translation_painted, window))
     timer = QTimer()
     player = Thread(target=run.replay, name='synthetic-replay', daemon=True)
     sampler = Thread(target=run.sample, name='process-sampler', daemon=True)
+    drain_deadline = None
 
     def observe_status(status):
         run.observe_status(status)
         if status.phase == 'waiting' and player.ident is None:
             sampler.start()
             player.start()
+            if args.demo_modes and args.translation != 'off':
+                for delay_ms, mode in ((6000, 'EN'), (11000, 'RU'), (17000, 'EN+RU')):
+                    QTimer.singleShot(delay_ms, partial(window.set_translation_mode, mode))
 
     def stop_after_playback():
+        waiting, running, age = window.translation_queue_load()
+        run.mt_queue.append((waiting, running, age))
         if not run.done.empty():
             if error := run.done.get_nowait():
                 run.errors.append(error)
-            timer.stop()
             run.stop_ns = perf_counter_ns()
             window.stop_capture()
+        if drain_deadline is not None:
+            if not waiting and not running:
+                finish()
+            elif perf_counter_ns() > drain_deadline:
+                run.errors.append('QuickMT did not drain within 15 seconds')
+                finish()
+
+    def capture_done():
+        nonlocal drain_deadline
+        drain_deadline = perf_counter_ns() + 15 * NANOSECONDS
 
     def finish():
+        timer.stop()
         run.closed_ns = perf_counter_ns()
         run.stop_sampler.set()
         if sampler.ident is not None:
@@ -282,15 +391,20 @@ def main():
             app.processEvents()
             if not window.grab().save(str(args.snapshot)):
                 run.errors.append('Window snapshot could not be saved')
-        result = run.results(reference, args.voice if args.limit is None else None)
+        result = run.results(reference, args.voice if args.repeat == 1 else None)
         result['voice'] = args.voice
-        if args.limit is not None:
+        result['translation_policy'] = args.translation
+        result['quickmt_settings'] = {'threads': args.quickmt_threads, 'beam_size': args.quickmt_beam_size}
+        result['qt_platform'] = app.platformName()
+        result['speech_s'] = len(speech) / output.rate
+        result['translation'] = run.translation_summary(window)
+        if args.limit is not None or args.repeat != 1:
             result['wer'] = None
         args.report.write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
-        app.exit(int(bool(run.errors)))
+        app.exit(int(bool(run.errors or run.mt_errors or result['translation']['unresolved_blocks'])))
 
     window.worker_status.connect(observe_status)
-    window.worker_done.connect(finish)
+    window.worker_done.connect(capture_done)
     timer.timeout.connect(stop_after_playback)
     timer.start(15)
     window.show()
@@ -298,7 +412,10 @@ def main():
     if args.mode == 'direct':
         options['source'] = run.direct_source
     QTimer.singleShot(0, lambda: window.start_capture(output, **options))
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        settings.cleanup()
 
 
 if __name__ == '__main__':

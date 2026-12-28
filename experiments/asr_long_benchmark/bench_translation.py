@@ -9,15 +9,19 @@ import platform
 import socket
 from statistics import quantiles
 import subprocess
+import sys
 from time import perf_counter, process_time, sleep
 from urllib.error import URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from captions.quickmt import MAX_OUTPUT, QuickMT
+
+
 ASSETS = Path("docs/reports/assets")
 VOICES = ("nastasia", "ernesto", "english_us", "english_indian_accent")
 BEAM_SIZE = 2
-MAX_OUTPUT = 256
 CONTROL = (
     ("negation", "We never retry a declined payment, even if the request times out."),
     ("negation", "The deployment did not fail because of the cache. It failed because the worker never started."),
@@ -87,25 +91,34 @@ class CTranslate:
     """Load a local CTranslate2 checkpoint and preserve its source/target tokenization."""
 
     def __init__(self, kind, root, threads):
-        import ctranslate2
-        import sentencepiece
-
         self.kind = kind
         source = root / kind
         self.identity = json.loads((source / "benchmark-source.json").read_text(encoding="utf-8"))
-        self.engine = ctranslate2.Translator(str(source if kind == "quickmt" else root / f"{kind}-int8"),
-                                            device="cpu", compute_type="int8",
-                                            intra_threads=threads, inter_threads=1)
-        sp_files = {"quickmt": ("src.spm.model", "tgt.spm.model"), "opus": ("source.spm", "target.spm"),
-                    "nllb": ("sentencepiece.bpe.model", "sentencepiece.bpe.model")}
-        source_name, target_name = sp_files[kind]
-        self.source_sp = sentencepiece.SentencePieceProcessor(model_file=str(source / source_name))
-        self.target_sp = sentencepiece.SentencePieceProcessor(model_file=str(source / target_name))
+        if kind == "quickmt":
+            self.engine = QuickMT(source, threads, BEAM_SIZE)
+        else:
+            self._load_converted(kind, root, source, threads)
         self.config = dict(self.identity, runtime=f"CTranslate2 {version('ctranslate2')}",
                            tokenizer=f"SentencePiece {version('sentencepiece')}", threads=threads,
                            compute_type=self.engine.compute_type, beam_size=BEAM_SIZE, max_output=MAX_OUTPUT)
 
+    def _load_converted(self, kind, root, source, threads):
+        """Load a converted OPUS or NLLB engine and the original tokenizer files."""
+        import ctranslate2
+        import sentencepiece
+
+        self.engine = ctranslate2.Translator(str(root / f"{kind}-int8"),
+                                            device="cpu", compute_type="int8",
+                                            intra_threads=threads, inter_threads=1)
+        sp_files = {"opus": ("source.spm", "target.spm"),
+                    "nllb": ("sentencepiece.bpe.model", "sentencepiece.bpe.model")}
+        source_name, target_name = sp_files[kind]
+        self.source_sp = sentencepiece.SentencePieceProcessor(model_file=str(source / source_name))
+        self.target_sp = sentencepiece.SentencePieceProcessor(model_file=str(source / target_name))
+
     def translate(self, source):
+        if self.kind == "quickmt":
+            return self.engine.translate(source)
         tokens = self.source_sp.encode(source, out_type=str)
         options = {}
         if self.kind == "opus":
