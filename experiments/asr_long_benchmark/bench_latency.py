@@ -62,8 +62,8 @@ class TracedStream(Stream):
                             "text": line.text})
 
 
-def replay(model, samples, block_ms, interval_ms, *, paced, diagnose=False):
-    """Give each block to ASR at its nominal end, with queue backlog retained."""
+def replay(model, samples, block_ms, interval_ms, *, paced, diagnose=False, on_pass=None):
+    """Feed timestamped audio blocks and optionally publish each response after the SDK returns."""
     block_samples = RATE * block_ms // 1000
     stream = TracedStream(model, interval_ms)
     next_notice = DIAGNOSTIC_INTERVAL_S
@@ -81,10 +81,14 @@ def replay(model, samples, block_ms, interval_ms, *, paced, diagnose=False):
                 if paced and remaining > 0:
                     sleep(remaining)
                 arrival = perf_counter() - stream.origin
+                previous = len(stream.events)
                 stream.add_audio(samples[start:end].tolist(), RATE)
-                stream.blocks.append((stream.audio_end_s, arrival, perf_counter() - stream.origin))
+                returned = perf_counter() - stream.origin
+                stream.blocks.append((stream.audio_end_s, arrival, returned))
                 if stream.error:
                     raise RuntimeError(stream.error)
+                if on_pass is not None and previous < len(stream.events):
+                    on_pass(stream.events[previous:], returned, stream.origin)
                 if diagnose and stream.audio_end_s >= next_notice:
                     print(f"Accepted {stream.audio_end_s:.2f}s of audio after "
                           f"{perf_counter() - stream.origin:.2f}s", flush=True)
@@ -93,11 +97,16 @@ def replay(model, samples, block_ms, interval_ms, *, paced, diagnose=False):
             stream.phase = "flush"
             if diagnose:
                 print(f"Flushing output at {stream.audio_end_s:.2f}s of audio", flush=True)
+            previous = len(stream.events)
             result = stream.stop()
+            returned = perf_counter() - stream.origin
             if stream.error or result is None:
                 raise RuntimeError(stream.error or "Moonshine did not return its final transcript")
             final = [{"line_id": line.line_id, "start_s": line.start_time, "text": line.text,
                       "complete": line.is_complete} for line in result.lines]
+            if on_pass is not None:
+                on_pass(stream.events[previous:] + [dict(line, complete=True) for line in final],
+                        returned, stream.origin)
     finally:
         stream.close()
         if diagnose:
