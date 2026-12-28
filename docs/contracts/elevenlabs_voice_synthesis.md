@@ -16,6 +16,8 @@
 & '.\experiments\asr_long_benchmark\run_elevenlabs.ps1' -SaveKey
 ```
 
+Для замены ранее сохранённого значения выполнить ту же команду с `-SaveKey -ReplaceKey`. В скрытый запрос вводится полный секретный ключ из окна создания API-ключа. Если сохранился только ID ключа, создать новый ключ с доступом к чтению голосов и синтезу речи. [Создание ключа ElevenLabs](https://elevenlabs.io/docs/help-center/technical/how-do-i-authorize-myself-using-an-api-key)
+
 Ключ сохраняется в `%LOCALAPPDATA%\Audio\ElevenLabs\credential.clixml` вне репозитория. Windows шифрует его для текущего пользователя на этом компьютере. Команда сохранения запрашивает только ключ. При синтезе обёртка читает это хранилище и передаёт ключ дочернему процессу Python. Если ключ уже предоставлен процессу через `ELEVENLABS_API_KEY`, используется значение из окружения. [Шифрование учётных данных PowerShell](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/export-clixml?view=powershell-5.1#example-3-encrypt-an-exported-credential-object)
 
 ## Генерация и результаты

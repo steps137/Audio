@@ -3,6 +3,9 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Save')]
     [switch]$SaveKey,
 
+    [Parameter(ParameterSetName = 'Save')]
+    [switch]$ReplaceKey,
+
     [Parameter(ParameterSetName = 'Generate')]
     [string]$ErnestoId,
 
@@ -21,23 +24,36 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
 if (-not $CredentialPath) {
     $CredentialPath = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Audio\ElevenLabs\credential.clixml'
 }
+$CredentialPath = [IO.Path]::GetFullPath($CredentialPath)
 
 if ($SaveKey) {
-    if (Test-Path -LiteralPath $CredentialPath) {
+    $replacing = Test-Path -LiteralPath $CredentialPath -PathType Leaf
+    if ($replacing -and -not $ReplaceKey) {
         Write-Output 'An ElevenLabs API key is already saved for this Windows account.'
         return
     }
 
     $secret = Read-Host 'Paste the ElevenLabs API key and press Enter' -AsSecureString
+    $pending = $null
     try {
         if ($secret.Length -eq 0) {
             throw 'The API key is empty.'
         }
-        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($CredentialPath)))
+        $folder = [IO.Path]::GetDirectoryName($CredentialPath)
+        $null = [IO.Directory]::CreateDirectory($folder)
+        $pending = Join-Path $folder ('.elevenlabs-' + [guid]::NewGuid().ToString('N') + '.clixml')
         $credential = [pscredential]::new('ElevenLabs', $secret)
-        Export-Clixml -LiteralPath $CredentialPath -InputObject $credential -NoClobber
+        Export-Clixml -LiteralPath $pending -InputObject $credential -NoClobber
+        if ($replacing) {
+            [IO.File]::Replace($pending, $CredentialPath, [NullString]::Value)
+        } else {
+            [IO.File]::Move($pending, $CredentialPath)
+        }
     } finally {
         $secret.Dispose()
+        if ($pending -and (Test-Path -LiteralPath $pending -PathType Leaf)) {
+            Remove-Item -LiteralPath $pending
+        }
     }
     Write-Output 'ElevenLabs API key saved for this Windows account.'
     return
