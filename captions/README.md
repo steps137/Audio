@@ -1,0 +1,32 @@
+# Локальные английские субтитры для Windows
+
+Откройте [Start-Captions.cmd](../Start-Captions.cmd), выберите выход воспроизведения и нажмите **Старт**. По умолчанию выбран текущий выход Windows. Статус «Распознавание · есть сигнал» означает, что программа получает звук. **Стоп** завершает обработку принятых блоков. Если выход отключился или поток прервался, нажмите **Обновить** и выберите доступное устройство.
+
+Звук всех приложений на выбранном выходе попадает в субтитры. Источник — выход воспроизведения Windows. Распознавание работает локально и держит аудио и текст в памяти. Выделяйте нужный фрагмент подтверждённого текста и копируйте через `Ctrl+C`. Текущая гипотеза показывается в отдельной строке.
+
+## Установка
+
+В PowerShell из корня проекта выполните следующую команду с установленным Python 3.12 x64. Установка пакетов обращается к PyPI.
+
+```powershell
+$python = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'
+& $python -m venv .cache/task-003/venv
+& .\.cache\task-003\venv\Scripts\python.exe -m pip install -r captions/requirements.txt
+.\Start-Captions.cmd
+```
+
+Ожидается локальная модель Moonshine Medium Streaming English `quantized_26_11_02`. На целевом ПК она лежит в `D:\AI\models\Moonshine\download.moonshine.ai\model\medium-streaming-en\quantized_26_11_02`. Для другой папки передайте `.\Start-Captions.cmd --model-dir "D:\path\to\model"`. [Подготовка модели](../docs/reports/REPORT_001_00_moonshine_first_test.md)
+
+## Проверка на тестовом материале
+
+Команды ниже используют подготовленные WAV из TASK_002. Нужен `ffmpeg` в `PATH`. Закончите звонки и остановите другие источники звука на выбранном выходе перед прогоном `loopback`. Результат содержит метрики в JSON. Снимок окна сохраняется только при явном `--snapshot`.
+
+```powershell
+$python = '.\.cache\task-003\venv\Scripts\python.exe'
+& $python -B -m unittest captions.test_session
+& $python -B -m captions.benchmark direct english_us --report .cache/task-003/direct.json
+& $python -B -m captions.benchmark loopback english_us --report .cache/task-003/loopback.json
+& $python -B -m captions.benchmark loopback nastasia --report .cache/task-003/nastasia.json
+```
+
+Для явного выбора устройства добавьте `--output` с уникальным фрагментом его названия. Для короткого теста паузы добавьте `--pause --limit 12` к `loopback english_us`. [Результаты TASK_003](../docs/reports/REPORT_003_00_wasapi_moonshine.md)

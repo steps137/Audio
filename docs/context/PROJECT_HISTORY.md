@@ -14,3 +14,4 @@ Durable milestone and decision history. Keep entries compact and link to authori
 
 - На двух длинных WAV выполнена матрица Moonshine, Nemotron INT8 и Qwen3-ASR INT8 с оценкой слов, границ, загрузки и задержек. Закреплён [порядок ElevenLabs](../contracts/elevenlabs_voice_synthesis.md). Генерация двух голосов из аккаунта ждёт доступа. [REPORT_002](../reports/REPORT_002_00_asr_long_benchmark.md)
 - После подтверждения голосов добавлены Настасья и Ernesto. Итог включает 12 файловых прогонов и пословную задержку на двух WAV с разметкой ElevenLabs. [REPORT_002](../reports/REPORT_002_00_asr_long_benchmark.md)
+- Реализовано нативное окно субтитров. На целевом Windows-ПК проверен путь от гарнитуры Realtek через WASAPI до Moonshine и окна Qt, с контролем прямой подачей того же WAV. [REPORT_003](../reports/REPORT_003_00_wasapi_moonshine.md)
