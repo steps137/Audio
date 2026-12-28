@@ -1,8 +1,9 @@
 """Regression checks for scoring boundaries independently of lexical edits."""
 
 import unittest
+from unittest.mock import patch
 
-from elevenlabs import sentence_spans
+from elevenlabs import NASTASIA_ID, sentence_spans, verify_voices
 from score import score
 
 
@@ -41,6 +42,18 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(sentence_spans(lines, timing), [{"id": 1, "start_s": 0, "end_s": 3},
                                                         {"id": 2, "start_s": 5, "end_s": 11}])
         self.assertEqual(sentence_spans(["No.", "It did."], timing), [])
+
+    def test_voice_preflight_accepts_verified_alias_and_catalog_spacing(self):
+        ernesto_id = "ZwLTvq6uCfb4W00YFl7F"
+        expected = [("nastasia", "Nastasia", NASTASIA_ID),
+                    ("ernesto", "Ernesto - Mexican-American Accent", ernesto_id)]
+        responses = [{"voice_id": NASTASIA_ID, "name": "Ai.Nastasia"},
+                     {"voice_id": ernesto_id, "name": "Ernesto -  Mexican-American Accent "}]
+        with patch("elevenlabs.api", side_effect=responses):
+            verify_voices("dummy", expected)
+        responses[1]["voice_id"] = NASTASIA_ID
+        with patch("elevenlabs.api", side_effect=responses), self.assertRaises(RuntimeError):
+            verify_voices("dummy", expected)
 
 
 if __name__ == "__main__":

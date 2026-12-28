@@ -6,7 +6,7 @@
 
 1. В нужном аккаунте подтвердить голоса. Для Гали использовать **Nastasia**, ID `UrqGMRmIdd73BHEhBvt6`, и модель `eleven_multilingual_v2`. Для **Ernesto - Mexican-American Accent** скопировать точный ID через **My Voices → ⋯ → Copy voice ID**. В исходном `game-face` подтверждённый ID Ernesto отсутствует. [Handoff по Настасье](../handoffs/HANDOFF_galya_elevenlabs.md) · [Voice Library](https://elevenlabs.io/docs/eleven-creative/voices/voice-library)
 2. Владелец аккаунта выдаёт один ключ с правами чтения голосов и синтеза речи. У всех доступных голосов аккаунта общий ключ, ID меняется отдельно. Ключ передаётся процессу как `ELEVENLABS_API_KEY`. Для этого проекта его можно один раз сохранить в Windows по команде ниже. [Настройка ключей](https://elevenlabs.io/docs/api-reference/authentication)
-3. До синтеза вызвать `GET /v1/voices/{voice_id}` для обоих ID и сверить возвращённые имена. HTTP-ответ подтверждает доступ именно в указанном аккаунте. [Проверка голоса](https://elevenlabs.io/docs/api-reference/voices/get)
+3. До синтеза вызвать `GET /v1/voices/{voice_id}` для обоих ID и сверить возвращённые имена. Для указанного ID Настасьи в проверенном аккаунте API возвращает имя `Ai.Nastasia`. Ernesto найден в Voice Library под ID `ZwLTvq6uCfb4W00YFl7F`. После добавления голоса в My Voices доступ подтверждает ответ API аккаунта. [Проверка голоса](https://elevenlabs.io/docs/api-reference/voices/get)
 
 ## Однократное сохранение ключа
 

@@ -45,10 +45,13 @@ def verify_voices(key, voices):
     """Require both exact account voices to be visible before any synthesis call."""
     for _, expected, voice_id in voices:
         voice = api(f"/v1/voices/{voice_id}", key)
-        actual = voice.get("name", "").strip().replace("–", "-").replace("—", "-")
-        if voice.get("voice_id") != voice_id or actual.casefold() != expected.casefold():
+        actual = " ".join(voice.get("name", "").replace("–", "-").replace("—", "-").split())
+        expected_names = {expected.casefold()}
+        if voice_id == NASTASIA_ID:
+            expected_names.add("ai.nastasia")
+        if voice.get("voice_id") != voice_id or actual.casefold() not in expected_names:
             raise RuntimeError(f"Voice {voice_id} is visible as {actual!r}, expected {expected!r}")
-        print(f"Verified {expected} ({voice_id})", flush=True)
+        print(f"Verified {actual} ({voice_id})", flush=True)
 
 
 def sentence_spans(sentences, alignment):
