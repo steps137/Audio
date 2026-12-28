@@ -8,7 +8,7 @@ from PySide6.QtCore import QEvent, QPoint, QRect, QSettings, Qt, Signal, Slot
 from PySide6.QtGui import QIcon, QPainter, QPalette, QPixmap, QRegion, QTextCursor
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QGroupBox,
                                QHBoxLayout, QLabel, QMainWindow,
-                               QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QSplitterHandle,
+                               QMenu, QMessageBox, QPlainTextEdit, QPushButton, QSpinBox, QSplitter, QSplitterHandle,
                                QToolButton, QVBoxLayout, QWidget)
 from shiboken6 import isValid
 
@@ -26,9 +26,38 @@ MARGIN_X = 6
 MARGIN_Y = 5
 RESIZE_MARGIN = 12
 DIVIDER_HEIGHT = 10
+MAX_BACKGROUND_TRANSPARENCY = 50  # Keep a visible backing behind the captions.
 FAULT_STYLE = '''QPushButton { background: #b42318; color: white; border: 1px solid #8a1c13; border-radius: 4px; }
                  QPushButton:focus { border: 2px solid #ffffff; }
                  QPushButton:hover:enabled { background: #9e2118; }'''
+
+
+def _paint_background(widget, rect, role, alpha):
+    color = widget.palette().color(role)
+    color.setAlpha(alpha)
+    with QPainter(widget) as painter:
+        # Replace the underlying pixels so stacked backgrounds do not accumulate opacity.
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        painter.fillRect(rect, color)
+
+
+class _CaptionPanel(QWidget):
+    """Paint the window surface separately from its text and controls."""
+
+    background_alpha = 255
+
+    def refresh_foreground(self, theme):
+        """Keep the theme's foreground colors at full opacity on the caption surface."""
+        palette = QPalette()
+        for group in (QPalette.ColorGroup.Active, QPalette.ColorGroup.Inactive, QPalette.ColorGroup.Disabled):
+            for role in (QPalette.ColorRole.Text, QPalette.ColorRole.HighlightedText, QPalette.ColorRole.WindowText):
+                color = theme.color(group, role)
+                color.setAlpha(255)
+                palette.setColor(group, role, color)
+        self.setPalette(palette)
+
+    def paintEvent(self, event):
+        _paint_background(self, event.rect(), QPalette.ColorRole.Window, self.background_alpha)
 
 
 class _DragTitle(QLabel):
@@ -110,8 +139,15 @@ class _Transcript(QPlainTextEdit):
     """Keep the newest line in view when resizing a live, bottom-scrolled transcript."""
 
     painted = Signal()
+    background_alpha = 255
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.viewport().setAutoFillBackground(False)
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
 
     def paintEvent(self, event):
+        _paint_background(self.viewport(), event.rect(), QPalette.ColorRole.Base, self.background_alpha)
         super().paintEvent(event)
         self.painted.emit()
 
@@ -218,10 +254,12 @@ class CaptionWindow(QMainWindow):
         self._recording_warning = None
         self.setWindowTitle('Английские субтитры')
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setMinimumSize(230, 120)
 
-        panel = QWidget()
+        panel = _CaptionPanel()
         self.setCentralWidget(panel)
+        panel.refresh_foreground(self.palette())
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(MARGIN_X, MARGIN_Y, MARGIN_X, MARGIN_Y)
         layout.setSpacing(4)
@@ -312,6 +350,8 @@ class CaptionWindow(QMainWindow):
         self.recording_done.connect(self.on_recording_done, Qt.ConnectionType.QueuedConnection)
         self.history.painted.connect(self._count_paint)
         self.draft.painted.connect(self._count_paint)
+        self.background_transparency.valueChanged.connect(self._apply_background_transparency)
+        self._apply_background_transparency(self.background_transparency.value())
         self.statistics = StatisticsDialog(self)
         self.resize(560, 230)
         self._draft_height = 2 * self.draft.fontMetrics().lineSpacing() + 13
@@ -353,6 +393,16 @@ class CaptionWindow(QMainWindow):
         self.show_draft.setChecked(self.preferences.value('draft-visible', True, type=bool))
         self.show_draft.toggled.connect(self._show_draft)
         settings_layout.addWidget(self.show_draft)
+        appearance = QFormLayout()
+        self.background_transparency = QSpinBox()
+        self.background_transparency.setRange(0, MAX_BACKGROUND_TRANSPARENCY)
+        self.background_transparency.setSingleStep(5)
+        self.background_transparency.setSuffix(' %')
+        self.background_transparency.setValue(self.preferences.value('background-transparency', 0, type=int))
+        self.background_transparency.valueChanged.connect(
+            lambda value: self.preferences.setValue('background-transparency', value))
+        appearance.addRow('Прозрачность &фона', self.background_transparency)
+        settings_layout.addLayout(appearance)
         self.experimental = QGroupBox('Экспериментальные настройки')
         form = QFormLayout(self.experimental)
         self.mode = QComboBox()
@@ -385,6 +435,17 @@ class CaptionWindow(QMainWindow):
         buttons.button(QDialogButtonBox.StandardButton.Close).setText('Закрыть')
         buttons.rejected.connect(self.settings.reject)
         settings_layout.addWidget(buttons)
+
+    @Slot(int)
+    def _apply_background_transparency(self, percent):
+        """Update the painted surfaces, leaving text and control palettes intact."""
+        alpha = round(255 * (100 - percent) / 100)
+        panel = self.centralWidget()
+        panel.background_alpha = alpha
+        panel.update()
+        for area in (self.history, self.draft):
+            area.background_alpha = alpha
+            area.viewport().update()
 
     def _enable_soft_options(self):
         for control in (self.confirmations, self.portion, self.timer):
@@ -446,6 +507,11 @@ class CaptionWindow(QMainWindow):
         if hasattr(self, 'border'):
             self.border.setGeometry(self.centralWidget().rect())
             self.border.update_mask()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.PaletteChange and self.centralWidget() is not None:
+            self.centralWidget().refresh_foreground(self.palette())
 
     @Slot()
     def refresh_outputs(self):
